@@ -52,6 +52,10 @@ jobs:
         env:
           GCS_BUCKET: ${{ secrets.GCS_BUCKET_NAME }}
         run: |
+          if [ -z "$GCS_BUCKET" ]; then
+            echo "Error: GCS_BUCKET_NAME secret is not set. Skipping sync."
+            exit 1
+          fi
           gsutil cp config/system_config.json gs://$GCS_BUCKET/config/system_config.json
 
       - name: Verify deployment (optional)
