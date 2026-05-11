@@ -38,20 +38,15 @@ jobs:
           project_id: ${{ secrets.GCP_PROJECT_ID }}
           install_components: 'alpha'
 
-      # Build the container image using Cloud Build (no Dockerfile needed for Functions Framework)
-      - name: Build container image
-        run: |
-          IMAGE_URI=gcr.io/${{ secrets.GCP_PROJECT_ID }}/book-summary-system:${{ github.sha }}
-          gcloud builds submit --tag $IMAGE_URI .
-
+      # Build and deploy using Cloud Buildpacks (Procfile detected automatically)
       - name: Deploy to Cloud Run
         run: |
-          IMAGE_URI=gcr.io/${{ secrets.GCP_PROJECT_ID }}/book-summary-system:${{ github.sha }}
           gcloud run deploy book-summary-system \
-            --image $IMAGE_URI \
+            --source ./cloud_function \
             --region asia-northeast1 \
             --platform managed \
-            --allow-unauthenticated
+            --allow-unauthenticated \
+            --quiet
 
       - name: Sync system_config.json to GCS
         env:
