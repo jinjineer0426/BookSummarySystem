@@ -52,7 +52,7 @@ graph TD
 
 | 設定 | 値 | 説明 |
 |:---|:---|:---|
-| `TOC_EXTRACTION_MODEL` | `gemini-2.5-flash` | 使用するGeminiモデル |
+| `TOC_EXTRACTION_MODEL` | `gemini-3-flash-preview` | 使用するGeminiモデル |
 | `TOC_IMAGE_DPI` | `100` | 画像変換時のDPI |
 | `TOC_SCAN_START_PAGE` | `3` | スキャン開始ページ (0-indexed) |
 | `TOC_SCAN_END_PAGE` | `30` | スキャン終了ページ |

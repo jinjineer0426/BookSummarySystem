@@ -49,7 +49,7 @@ def main():
     
     # Extract TOC with Vision AI
     print("\n3️⃣ Extracting TOC with Vision AI...")
-    print(f"   Model: gemini-2.5-flash")
+    print(f"   Model: gemini-3-flash-preview")
     result = processor.extract_toc_with_ai(
         pdf_path, 
         gemini, 

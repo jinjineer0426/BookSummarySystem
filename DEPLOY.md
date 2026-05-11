@@ -1,150 +1,248 @@
 # Book Summary System Deployment Guide
 
-This guide explains how to deploy the Book Summary System to Google Cloud Platform (GCP) and Google Apps Script (GAS).
+This guide explains how to deploy the Book Summary System to Google Cloud Platform (GCP) using the automated GitHub Actions CI/CD pipeline.
+
+## Overview
+
+| Component | Technology |
+|---|---|
+| AI Model | Gemini 3 Flash Preview (`gemini-3-flash-preview`) |
+| Compute | Cloud Run (asia-northeast1) |
+| CI/CD | GitHub Actions + Workload Identity Federation (WIF) |
+| Config Source of Truth | GCS (`config/system_config.json`) |
+| Async Processing | Cloud Tasks |
+
+---
 
 ## Prerequisites
 
-1. **Google Cloud Project**: You need an active GCP project.
-2. **Billing Enabled**: Cloud Functions and Gemini API require billing to be enabled.
-3. **APIs Enabled**:
-    * Search for and enable: "Cloud Functions API", "Cloud Build API", "Google Drive API", "Vertex AI API".
+- **Google Cloud Project** with billing enabled
+- **gcloud CLI** authenticated (`gcloud auth login`)
+- **GitHub repository** (this repo is `jinjineer0426/BookSummarySystem`)
+- **Python 3.11+** (via `brew install python@3.11`)
 
-## Step 1: Google Cloud Storage (GCS) Setup
+---
 
-1. Go to the [GCS Browser](https://console.cloud.google.com/storage/browser).
-2. **Create a Bucket**:
-    * Name: `your-unique-bucket-name` (e.g., `my-book-summary-config`).
-    * Location: `Region` (e.g., `asia-northeast1` for Tokyo).
-    * Leave other settings as default.
-3. **Upload Configuration Files**:
-    * Create a folder named `config` inside the bucket.
-    * Upload `master_concepts.json` and `master_categories.json` from the `config/` directory on your machine to this `config/` folder in the bucket.
+## Step 1: GCP APIs Enablement
 
-## Step 2: Deploy to Cloud Run
+```bash
+export CLOUDSDK_PYTHON=$(which python3.11)
+PROJECT_ID=gen-lang-client-0341760389
 
-We use Cloud Run instead of Cloud Functions for better control over the environment and stability.
+gcloud services enable \
+  iam.googleapis.com \
+  sts.googleapis.com \
+  iamcredentials.googleapis.com \
+  run.googleapis.com \
+  cloudbuild.googleapis.com \
+  compute.googleapis.com \
+  --project=$PROJECT_ID
+```
 
-1. **Preparation**:
-    * Ensure `Procfile` exists in `cloud_function/` with the following content:
+---
 
-        ```procfile
-        web: functions-framework --target=main_http_entry --port=$PORT
-        ```
+## Step 2: Workload Identity Federation (WIF) Setup
 
-2. **Deployment Command**:
-    * Open your terminal and navigate to the `cloud_function/` directory.
-    * Run the following command (replace variables with your values):
+GitHub Actions uses WIF for **keyless authentication** — no service account JSON keys are stored anywhere.
 
-        ```bash
-        gcloud run deploy process-book \
-          --source . \
-          --region asia-northeast1 \
-          --allow-unauthenticated \
-          --update-env-vars "GCP_PROJECT_ID=your-project-id,GCS_BUCKET_NAME=your-bucket-name,GEMINI_API_KEY=your-key,GCP_REGION=asia-northeast1,CLOUD_TASKS_QUEUE=book-summary-queue,FUNCTION_URL=https://your-service-url..."
-        ```
+### 2-1. Service Account
 
-    * *Note*: The first time you deploy, you won't have the `FUNCTION_URL`. Deploy once, get the URL, then redeploy with the correct `FUNCTION_URL`.
+```bash
+# Service account already created:
+SA_EMAIL=github-actions-deployer@${PROJECT_ID}.iam.gserviceaccount.com
 
-3. **Environment Variables**:
-    * `GCP_PROJECT_ID`: Your Project ID.
-    * `GCS_BUCKET_NAME`: The bucket name from Step 1.
-    * `GEMINI_API_KEY`: Your Gemini API Key.
-    * `CLOUD_TASKS_QUEUE`: Name of the queue (e.g., `book-summary-queue`).
-    * `FUNCTION_URL`: The URL of the Cloud Run service itself (used for async callbacks).
-    * `FUNCTION_TARGET`: Should be set to `main_http_entry`.
-    * `GEMINI_MODEL_ID`: (Optional) The Gemini model ID to use (default: `gemini-2.5-flash`).
+# Grant IAM roles (condition required if project has conditional bindings)
+CONDITION="expression=request.time < timestamp('2100-01-01T00:00:00Z'),title='unlimited',description='no expiration'"
 
-4. **Cloud Tasks Queue Setup**:
-    * Create a queue if it doesn't exist:
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/run.admin" \
+  --condition="${CONDITION}"
 
-        ```bash
-        gcloud tasks queues create book-summary-queue --location=asia-northeast1
-        ```
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/iam.serviceAccountUser" \
+  --condition="${CONDITION}"
 
-## Step 3: Service Account & Permissions
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/storage.admin" \
+  --condition="${CONDITION}"
 
-The Cloud Function needs permission to access GCS and Drive.
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/cloudbuild.builds.editor" \
+  --condition="${CONDITION}"
+```
 
-1. Find the "Runtime service account" of your function (usually `PROJECT_ID-compute@developer.gserviceaccount.com`).
-2. **IAM**: Go to IAM & Admin.
-3. Grant this service account:
-    * `Storage Object Admin` (to read/write config files).
-    * `Vertex AI User` (to use Gemini).
-4. **Drive Access**:
-    * The Service Account needs access to your Google Drive folders.
-    * Copy the Service Account Email address.
-    * Go to your Google Drive folder (where PDFs are).
-    * **Share** the folder with the Service Account Email (Editor role).
-    * Also share the destination folder (where MD files will go) if different.
+### 2-2. Workload Identity Pool & Provider
 
-## Step 4: Google Apps Script (GAS) Setup
+```bash
+# Create Pool
+gcloud iam workload-identity-pools create "github-actions-pool" \
+  --location="global" \
+  --display-name="GitHub Actions Pool" \
+  --project=$PROJECT_ID
 
-1. Open your Google Apps Script editor (or create a new project).
-2. **Required**: Update Manifest (`appsscript.json`) for Auth.
-    * Click "Project Settings" (Gear icon) -> Check "Show 'appsscript.json' manifest file in editor".
-    * Go back to Editor -> Open `appsscript.json`.
-    * Paste content from `gas/appsscript.json` (This enables `openid` scope needed for IAM auth).
-3. **Copy Code**:
-    * Create `Trigger.gs`, `PDFTool.gs`, `GcsStorage.gs` and paste the content from the `gas/` directory.
+# Create OIDC Provider (repository-scoped for security)
+gcloud iam workload-identity-pools providers create-oidc "github-provider" \
+  --location="global" \
+  --workload-identity-pool="github-actions-pool" \
+  --display-name="GitHub Provider" \
+  --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
+  --attribute-condition="assertion.repository=='jinjineer0426/BookSummarySystem'" \
+  --issuer-uri="https://token.actions.githubusercontent.com" \
+  --project=$PROJECT_ID
 
-### Configuration (Crucial Step)
+# Bind WIF to Service Account
+PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format="value(projectNumber)")
+gcloud iam service-accounts add-iam-policy-binding ${SA_EMAIL} \
+  --role="roles/iam.workloadIdentityUser" \
+  --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-actions-pool/attribute.repository/jinjineer0426/BookSummarySystem" \
+  --condition="${CONDITION}" \
+  --project=$PROJECT_ID
+```
 
-Instead of editing the code directly, we use **Script Properties** for security.
+### 2-3. Verify Values for GitHub Secrets
 
-1. Go to **Project Settings** (Gear icon).
-2. Scroll to **Script Properties**.
-3. Click **Edit script properties** -> **Add script properties**.
-4. Add the following key-value pairs:
+```bash
+echo "GCP_PROJECT_ID: ${PROJECT_ID}"
+echo "WIF_SERVICE_ACCOUNT: ${SA_EMAIL}"
+echo "WIF_PROVIDER: projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider"
+```
+
+---
+
+## Step 3: GitHub Secrets Configuration
+
+Go to **Repository → Settings → Secrets and variables → Actions → New repository secret** and add:
+
+| Secret Name | Value |
+|---|---|
+| `GCP_PROJECT_ID` | `gen-lang-client-0341760389` |
+| `WIF_SERVICE_ACCOUNT` | `github-actions-deployer@gen-lang-client-0341760389.iam.gserviceaccount.com` |
+| `WIF_PROVIDER` | `projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider` |
+| `GCS_BUCKET_NAME` | Your GCS bucket name (e.g. `book-summary-xxxxx`) |
+
+> **Security Note**: This repository is public. WIF is safe because:
+> - GitHub Secrets are never exposed in logs
+> - The WIF Provider is scoped to `jinjineer0426/BookSummarySystem` only via `attribute.condition`
+> - No service account JSON keys exist anywhere
+
+---
+
+## Step 4: GCS Setup
+
+```bash
+# Create config folder and upload initial config
+gsutil cp config/system_config.json gs://$GCS_BUCKET_NAME/config/system_config.json
+gsutil cp config/master_concepts.json gs://$GCS_BUCKET_NAME/config/master_concepts.json
+gsutil cp config/master_categories.json gs://$GCS_BUCKET_NAME/config/master_categories.json
+```
+
+---
+
+## Step 5: Cloud Run Environment Variables
+
+After the first deployment, set Cloud Run environment variables via the Console or:
+
+```bash
+gcloud run services update book-summary-system \
+  --region asia-northeast1 \
+  --update-env-vars "\
+GCP_PROJECT_ID=gen-lang-client-0341760389,\
+GCS_BUCKET_NAME=<YOUR_BUCKET>,\
+GEMINI_API_KEY=<YOUR_KEY>,\
+GCP_REGION=asia-northeast1,\
+CLOUD_TASKS_QUEUE=book-summary-queue,\
+FUNCTION_URL=https://<YOUR_CLOUD_RUN_URL>"
+```
+
+> **Note on Model**: `GEMINI_MODEL_ID` is managed via `config/system_config.json` (currently `gemini-3-flash-preview`). You do not need to set it manually.
+
+---
+
+## Step 6: Cloud Tasks Queue
+
+```bash
+gcloud tasks queues create book-summary-queue --location=asia-northeast1
+```
+
+---
+
+## Step 7: Cloud Run Service Account Permissions
+
+The Cloud Run runtime service account needs access to GCS and Drive:
+
+1. Find the runtime service account: `<PROJECT_NUMBER>-compute@developer.gserviceaccount.com`
+2. Grant roles:
+   - `roles/storage.objectAdmin` (read/write GCS)
+   - `roles/aiplatform.user` or Gemini API via API Key
+3. Share Google Drive source and destination folders with the service account email.
+
+---
+
+## Step 8: Google Apps Script (GAS) Setup
+
+1. Open GAS editor and create/update `Trigger.gs`, `PDFTool.gs`, `GcsStorage.gs` from the `gas/` directory.
+2. Update `appsscript.json` from `gas/appsscript.json`.
+3. Go to **Project Settings → Script Properties** and add:
 
 | Property | Value Example | Description |
-| :--- | :--- | :--- |
-| `GCS_BUCKET` | `my-book-summary-config` | Your GCS bucket name |
-| `CLOUD_FUNCTION_URL` | `https://...cloudfunctions.net/process_book` | Cloud Function URL from Step 2 |
-| `ANALYZE_URL` | `https://...cloudfunctions.net/analyze_concepts` | (Optional) If you have a separate analysis function |
-| `PROCESSED_SHEET_ID` | `18Atya...` | ID of your logging Google Sheet |
-| `LOG_SHEET_NAME` | `log` | Sheet name for logs |
-| `GEMINI_API_KEY` | `AIzaSy...` | Your Gemini API Key |
-| `PDF_SCAN_RAW_FOLDER_ID` | `1wJuMC...` | ID of folder where you upload raw scans |
-| `PDF_FALLBACK_FOLDER_ID` | `1YsZJA...` | ID of folder for failed/skipped files |
+|---|---|---|
+| `GCS_BUCKET` | `book-summary-xxxxx` | GCS bucket name |
+| `CLOUD_FUNCTION_URL` | `https://...run.app/process_book` | Cloud Run service URL |
+| `PROCESSED_SHEET_ID` | `18Atya...` | Google Sheet ID for logs |
+| `LOG_SHEET_NAME` | `log` | Sheet tab name |
+| `GEMINI_API_KEY` | `AIzaSy...` | Gemini API Key |
+| `PDF_SCAN_RAW_FOLDER_ID` | `1wJuMC...` | Raw scan upload folder |
+| `PDF_FALLBACK_FOLDER_ID` | `1YsZJA...` | Fallback folder for failed files |
+| `SOURCE_FOLDERS` | `{"Business": "ID1", "Tech": "ID2"}` | Source folder map (JSON) |
+| `PDF_DESTINATION_FOLDERS` | `{"Manga": "IDA", "Tech": "IDB"}` | Destination folder map (JSON) |
 
-1. **JSON Properties**: Some properties require JSON string values.
-    * **SOURCE_FOLDERS**: `{"Business": "FOLDER_ID_1", "Tech": "FOLDER_ID_2"}`
-    * **PDF_DESTINATION_FOLDERS**: `{"Manga": "ID_A", "Technical": "ID_B"}`
+4. Run `setupTrigger` to activate the daily trigger.
 
-## Step 5: Initialize & Test
+---
 
-1. **Set Trigger**:
-    * Run `setupTrigger` function in `Trigger.gs`. (Sets up daily check at 1 AM)
-    * Run `setupSyncTrigger` function in `GcsStorage.gs`. (Sets up daily sync at 2 AM)
+## CI/CD Workflow Reference
 
-## Step 6: Automated Job Cleanup (Cloud Scheduler)
+**File**: `.github/workflows/deploy-cloudrun.yaml`
 
-To prevent GCS storage costs from growing indefinitely, set up a weekly job to clean up old job folders.
+| Trigger | Action |
+|---|---|
+| Push to `master` | Auto-deploy to Cloud Run + sync config to GCS |
+| Manual (`workflow_dispatch`) | Same as above |
 
-1. **Identify Service Account**:
-    * Use the runtime service account from Step 3 (e.g., `gen-lang-client-0341760389@appspot.gserviceaccount.com`).
+**Steps**:
+1. Checkout → Python 3.11 setup → Install dependencies
+2. WIF authentication (keyless)
+3. `gcloud builds submit` → Container image built via Cloud Build
+4. `gcloud run deploy` → Deploy to Cloud Run (asia-northeast1)
+5. `gsutil cp` → Sync `config/system_config.json` to GCS
+6. Health check via `curl`
 
-2. **Create Scheduler Job**:
-    * Run the following command in your terminal:
+---
 
-        ```bash
-        gcloud scheduler jobs create http cleanup-old-jobs \
-          --location=asia-northeast1 \
-          --schedule="0 5 * * 0" \
-          --uri="<YOUR_SERVICE_URL>/cleanup_jobs" \
-          --http-method=POST \
-          --oidc-service-account-email="<YOUR_SERVICE_ACCOUNT_EMAIL>" \
-          --time-zone="Asia/Tokyo"
-        ```
+## Automated Job Cleanup (Cloud Scheduler)
 
-    * *Note*: This job runs every Sunday at 5 AM JST and deletes completed jobs older than 7 days and failed jobs older than 3 days.
-3. **Run Manual Test**:
-    * Select `checkNewFiles` function and click "Run".
-    * Grant permissions when asked.
+```bash
+gcloud scheduler jobs create http cleanup-old-jobs \
+  --location=asia-northeast1 \
+  --schedule="0 5 * * 0" \
+  --uri="<YOUR_SERVICE_URL>/cleanup_jobs" \
+  --http-method=POST \
+  --oidc-service-account-email="<YOUR_SERVICE_ACCOUNT_EMAIL>" \
+  --time-zone="Asia/Tokyo"
+```
+
+Runs every Sunday at 5 AM JST — deletes completed jobs older than 7 days, failed jobs older than 3 days.
+
+---
 
 ## Verification
 
-1. Upload a PDF to the monitored folder.
-2. Wait for the daily trigger OR run `checkNewFiles` manually.
-3. Check the Google Sheet -> Should see a new row.
-4. Check the Output Folder in your Obsidian Vault -> Should see a Markdown file.
+1. Push to `master` → Watch GitHub Actions tab for deployment logs.
+2. After deploy, check Cloud Run service URL is accessible.
+3. Upload a test PDF to the monitored Google Drive folder.
+4. Run `checkNewFiles` in GAS or wait for the daily trigger.
+5. Check the Google Sheet and Obsidian Vault for the generated summary.

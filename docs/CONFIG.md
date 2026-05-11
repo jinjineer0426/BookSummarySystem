@@ -26,12 +26,14 @@ gsutil cp config/system_config.json gs://YOUR-BUCKET-NAME/config/
 
 Edit `config/system_config.json`:
 
+> **Note**: `config/system_config.json` is automatically synced to GCS on every `git push` to `master` via the GitHub Actions CI/CD workflow. Manual upload is only needed for the initial setup.
+
 ```json
 {
   "version": "1.0",
   "gemini": {
-    "model_id": "gemini-2.5-flash",
-    "toc_extraction_model": "gemini-2.5-flash"
+    "model_id": "gemini-3-flash-preview",
+    "toc_extraction_model": "gemini-3-flash-preview"
   },
   "folders": {
     "source_folders": {
@@ -72,8 +74,8 @@ ALERTS_ENABLED = "true"
 
 | Key | Description | Default |
 |:---|:---|:---|
-| `gemini.model_id` | Base Gemini model | `gemini-2.5-flash` |
-| `gemini.toc_extraction_model` | Model for TOC extraction | `gemini-2.5-flash` |
+| `gemini.model_id` | Base Gemini model | `gemini-3-flash-preview` |
+| `gemini.toc_extraction_model` | Model for TOC extraction | `gemini-3-flash-preview` |
 | `gemini.temperature` | Generation temperature | `0.2` |
 
 ### Processing Settings
@@ -123,14 +125,22 @@ const alertEmail = config.notifications.alert_email;
 
 ## Updating Configuration
 
-To update configuration without redeploying:
+Configuration is **automatically synced to GCS** on every push to `master` via CI/CD.
+To update configuration:
 
 1. Edit `config/system_config.json` locally
-2. Upload to GCS:
+2. Commit and push:
    ```bash
-   gsutil cp config/system_config.json gs://YOUR-BUCKET/config/
+   git add config/system_config.json
+   git commit -m "config: update model or settings"
+   git push origin master
    ```
-3. Configuration cache refreshes automatically after 5 minutes
+3. GitHub Actions will deploy Cloud Run **and** upload the new config to GCS automatically
+
+For manual sync (e.g. hotfix without full deploy):
+```bash
+gsutil cp config/system_config.json gs://YOUR-BUCKET/config/system_config.json
+```
 
 To force immediate refresh in GAS:
 ```javascript

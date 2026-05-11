@@ -27,7 +27,7 @@ import google.generativeai as genai
 # Configuration
 PDF_PATH = "/Users/takagishota/Documents/KnowledgeBase/ナシーム・ニコラス・タレブ_反脆弱性_上.pdf"
 TOC_MODEL = "gemini-2.0-flash-exp"  # 目次抽出用
-SUMMARY_MODEL = "gemini-2.5-flash"  # 要約用（精度維持）
+SUMMARY_MODEL = "gemini-3-flash-preview"  # 要約用（精度維持）
 
 # Pages to scan for TOC (usually first 15-25 pages)
 TOC_SCAN_PAGES = 25
@@ -224,7 +224,7 @@ def extract_toc_for_current_volume(toc_text: str, total_pages: int, pdf_filename
 
 def summarize_chapter(chapter_text: str, chapter_number: str, chapter_title: str, book_title: str) -> Dict[str, Any]:
     """
-    Summarize a chapter using gemini-2.5-flash with retry logic.
+    Summarize a chapter using gemini-3-flash-preview with retry logic.
     """
     # Truncate if too long
     max_chars = 50000

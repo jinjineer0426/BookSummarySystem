@@ -23,7 +23,7 @@ class GeminiService:
             self.model_name = get_config_value(
                 "gemini.model_id",
                 "GEMINI_MODEL_ID",
-                "gemini-2.5-flash"
+                "gemini-3-flash-preview"
             )
             self.embedding_model = "models/text-embedding-004"
             logger.debug(f"GeminiService initialized with model {self.model_name}")

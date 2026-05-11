@@ -1,0 +1,64 @@
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches: [ master ]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r cloud_function/requirements.txt
+
+      - name: Authenticate to Google Cloud using Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v1
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+          install_components: 'alpha'
+
+      # Build the container image using Cloud Build (no Dockerfile needed for Functions Framework)
+      - name: Build container image
+        run: |
+          IMAGE_URI=gcr.io/${{ secrets.GCP_PROJECT_ID }}/book-summary-system:${{ github.sha }}
+          gcloud builds submit --tag $IMAGE_URI .
+
+      - name: Deploy to Cloud Run
+        run: |
+          IMAGE_URI=gcr.io/${{ secrets.GCP_PROJECT_ID }}/book-summary-system:${{ github.sha }}
+          gcloud run deploy book-summary-system \
+            --image $IMAGE_URI \
+            --region asia-northeast1 \
+            --platform managed \
+            --allow-unauthenticated
+
+      - name: Sync system_config.json to GCS
+        env:
+          GCS_BUCKET: ${{ secrets.GCS_BUCKET_NAME }}
+        run: |
+          gsutil cp config/system_config.json gs://$GCS_BUCKET/config/system_config.json
+
+      - name: Verify deployment (optional)
+        run: |
+          curl -s https://$(gcloud run services describe book-summary-system --region asia-northeast1 --format='value(status.url)')/healthz || echo "Health check failed"
