@@ -62,5 +62,13 @@
         },
         "processed_sheet_id": "18Atya7cL1QN6NNo1mgisUKLsgJ6aj4pzBsrBp-zZPmQ",
         "clip_log_sheet_name": "clip_log"
+    },
+    "obsidian_output": {
+        "books_dir": "90_Library/books",
+        "books_index_path": "90_Library/00_Books_Index.md",
+        "enable_concept_index": false,
+        "enable_weekly_report": false,
+        "enable_inbox_processing": false,
+        "emit_wiki_links": false
     }
 }

@@ -28,7 +28,8 @@ from googleapiclient.errors import HttpError
 
 from config import (
     PROJECT_ID, BUCKET_NAME, OBSIDIAN_BUCKET_NAME,
-    REGION, QUEUE_NAME, FUNCTION_URL, GEMINI_API_KEY
+    REGION, QUEUE_NAME, FUNCTION_URL, GEMINI_API_KEY,
+    get_obsidian_output_config
 )
 from services.pdf_processor import PdfProcessor
 from services.gcs_service import GcsService
@@ -289,7 +290,12 @@ def prepare_book(request):
                         chapters = [{"title": "Full Text", "content": text}]
             
             # 2. Setup Job in GCS
-            master_concepts = list(gcs.get_concepts().get("concepts", {}).keys())
+            output_cfg = get_obsidian_output_config()
+            master_concepts = (
+                list(gcs.get_concepts().get("concepts", {}).keys())
+                if output_cfg["enable_concept_index"]
+                else []
+            )
             
             job_metadata = {
                 "job_id": job_id, "file_id": file_id, "book_title": file_name,
@@ -355,6 +361,13 @@ def process_gcs_inbox(request):
     Scans 00_Inbox in GCS and processes new clips.
     """
     try:
+        output_cfg = get_obsidian_output_config()
+        if not output_cfg["enable_inbox_processing"]:
+            return json.dumps({
+                "status": "disabled",
+                "message": "GCS inbox processing is disabled by config",
+            }), 200, {"Content-Type": "application/json; charset=utf-8"}
+
         gcs = GcsService()
         gemini = GeminiService()
         concept_normalizer = ConceptNormalizer(gcs, gemini)
@@ -447,6 +460,13 @@ def analyze_concepts(request):
     Returns: JSON report with hub concepts, duplicates, etc.
     """
     try:
+        output_cfg = get_obsidian_output_config()
+        if not output_cfg["enable_weekly_report"]:
+            return json.dumps({
+                "status": "disabled",
+                "message": "Weekly concepts report is disabled by config",
+            }), 200, {"Content-Type": "application/json; charset=utf-8"}
+
         gcs = GcsService()
         analyzer = AnalysisService(gcs)
         

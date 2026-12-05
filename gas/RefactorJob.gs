@@ -9,6 +9,7 @@ function getRefactorConfig_() {
   const props = PropertiesService.getScriptProperties();
   
   return {
+    ENABLE_WEEKLY_REPORT: config.obsidian_output?.enable_weekly_report === true,
     ANALYZE_URL: config.refactor_job?.analyze_url || 
                  props.getProperty('ANALYZE_URL') || ''
   };
@@ -20,6 +21,10 @@ function getRefactorConfig_() {
  */
 function runWeeklyReview() {
   const CONFIG = getRefactorConfig_();  // Load config
+  if (!CONFIG.ENABLE_WEEKLY_REPORT) {
+    console.log('Weekly concepts report is disabled by obsidian_output.enable_weekly_report');
+    return;
+  }
   try {
     const response = UrlFetchApp.fetch(CONFIG.ANALYZE_URL, {
       method: "POST",
@@ -37,6 +42,11 @@ function runWeeklyReview() {
     }
     
     const result = JSON.parse(resultText);
+    
+    if (result.status === "disabled") {
+      console.log(result.message || "Weekly concepts report is disabled");
+      return;
+    }
     
     if (result.status !== "success") {
       sendErrorEmail("Concepts Index Analysis Error", result.message || "Unknown error");

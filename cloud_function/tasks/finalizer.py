@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Dict, Any, List, Optional
 import functions_framework
 
-from config import BUCKET_NAME
+from config import BUCKET_NAME, get_obsidian_output_config
 from services.gcs_service import GcsService
 from services.gemini_service import GeminiService
 from services.index_service import IndexService, ConceptNormalizer
@@ -85,53 +85,49 @@ def finalize_book(request):
             chapter_summaries
         )
         
-        # 4. Normalize concepts
-        concept_normalizer = ConceptNormalizer(gcs, gemini)
-        normalized_concepts = concept_normalizer.normalize(
-            book_summary.get("allKeyConcepts", []),
-            metadata.get("book_title", "Unknown")
+        output_cfg = get_obsidian_output_config()
+        enable_concept_index = output_cfg["enable_concept_index"]
+        emit_wiki_links = output_cfg["emit_wiki_links"]
+
+        # 4. Prepare and optionally normalize concepts
+        final_data = _prepare_final_data(
+            gcs,
+            gemini,
+            metadata,
+            book_summary,
+            chapter_summaries,
+            enable_concept_index=enable_concept_index,
         )
-        
-        # 5. Prepare final data
-        final_data = {
-            "title": book_summary.get("title", metadata.get("book_title")),
-            "author": book_summary.get("author", "Unknown"),
-            "suggestedSubfolder": book_summary.get("suggestedSubfolder", "Other"),
-            "allKeyConcepts": [c["normalized"] for c in normalized_concepts],
-            "summary": book_summary.get("summary", ""),
-            "chapters": chapter_summaries
-        }
-        
-        # Normalize chapter concepts
-        for chapter in final_data["chapters"]:
-            chapter_concepts = concept_normalizer.normalize(
-                chapter.get("keyConcepts", []),
-                final_data["title"]
-            )
-            chapter["keyConcepts"] = [c["normalized"] for c in chapter_concepts]
-        
+
         # 6. Generate markdown
-        md_content = _format_as_markdown(final_data, metadata.get("file_id", ""))
-        
-        # 7. Write to Obsidian Vault
+        md_content = _format_as_markdown(
+            final_data,
+            metadata.get("file_id", ""),
+            emit_wiki_links=emit_wiki_links,
+        )
+
+        # 7. Write to Obsidian Vault (isolated library folder)
         clean_title = re.sub(r'[\\/:*?"<>|]', '_', final_data["title"])
-        md_path = f"01_Reading/{clean_title}.md"
+        books_dir = output_cfg["books_dir"].strip("/")
+        md_path = f"{books_dir}/{clean_title}.md" if books_dir else f"{clean_title}.md"
         gcs_uri = gcs.write_to_obsidian_vault(md_path, md_content)
         logger.log_stage("finalization", "file_written", gcs_uri=gcs_uri)
-        
+
         # 8. Update indexes
         index_service.update_books_index(
             final_data["title"],
             final_data["author"],
-            final_data["suggestedSubfolder"]
+            final_data["suggestedSubfolder"],
+            index_path=output_cfg["books_index_path"],
+            books_dir=output_cfg["books_dir"],
         )
-        index_service.update_concepts_index(
-            final_data["allKeyConcepts"],
-            final_data["title"]
-        )
-        
-        # 9. Flush all pending concepts/categories to GCS (batch write)
-        gcs.flush_all_pending()
+        if enable_concept_index:
+            index_service.update_concepts_index(
+                final_data["allKeyConcepts"],
+                final_data["title"]
+            )
+            # 9. Flush all pending concepts/categories to GCS (batch write)
+            gcs.flush_all_pending()
         
         # 10. Mark job as complete
         tracker.mark_completed(gcs_uri)
@@ -240,13 +236,78 @@ def _generate_book_summary(
     return result
 
 
-def _format_as_markdown(data: Dict[str, Any], original_file_id: str) -> str:
+def _dedupe_concepts(concepts: List[Any]) -> List[str]:
+    """Returns unique stripped concept strings while preserving order."""
+    seen = set()
+    unique: List[str] = []
+    for item in concepts or []:
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.add(text)
+            unique.append(text)
+    return unique
+
+
+def _prepare_final_data(
+    gcs: GcsService,
+    gemini: GeminiService,
+    metadata: Dict[str, Any],
+    book_summary: Dict[str, Any],
+    chapter_summaries: List[Dict[str, Any]],
+    enable_concept_index: bool,
+) -> Dict[str, Any]:
+    """Builds final book payload, normalizing concepts only when enabled."""
+    if enable_concept_index:
+        concept_normalizer = ConceptNormalizer(gcs, gemini)
+        normalized_concepts = concept_normalizer.normalize(
+            book_summary.get("allKeyConcepts", []),
+            metadata.get("book_title", "Unknown"),
+        )
+        book_concepts = [c["normalized"] for c in normalized_concepts]
+    else:
+        concept_normalizer = None
+        book_concepts = _dedupe_concepts(book_summary.get("allKeyConcepts", []))
+
+    final_data = {
+        "title": book_summary.get("title", metadata.get("book_title")),
+        "author": book_summary.get("author", "Unknown"),
+        "suggestedSubfolder": book_summary.get("suggestedSubfolder", "Other"),
+        "allKeyConcepts": book_concepts,
+        "summary": book_summary.get("summary", ""),
+        "chapters": chapter_summaries,
+    }
+
+    for chapter in final_data["chapters"]:
+        if concept_normalizer is not None:
+            chapter_concepts = concept_normalizer.normalize(
+                chapter.get("keyConcepts", []),
+                final_data["title"],
+            )
+            chapter["keyConcepts"] = [c["normalized"] for c in chapter_concepts]
+        else:
+            chapter["keyConcepts"] = _dedupe_concepts(chapter.get("keyConcepts", []))
+
+    return final_data
+
+
+def _format_concepts(concepts: List[str], emit_wiki_links: bool) -> str:
+    """Formats concepts either as Obsidian wiki links or plain text."""
+    if emit_wiki_links:
+        return " ".join(f"[[{c}]]" for c in concepts)
+    return ", ".join(str(c) for c in concepts)
+
+
+def _format_as_markdown(
+    data: Dict[str, Any],
+    original_file_id: str,
+    emit_wiki_links: bool = False,
+) -> str:
     """Formats the summary data into a Markdown string."""
     today = datetime.now().strftime('%Y-%m-%d')
     pdf_url = f"https://drive.google.com/file/d/{original_file_id}/view" if original_file_id else ""
-    
-    concepts_links = " ".join([f"[[{c}]]" for c in data.get('allKeyConcepts', [])])
-    
+
+    concepts_links = _format_concepts(data.get('allKeyConcepts', []), emit_wiki_links)
+
     md = f"""---
 title: "{data.get('title')}"
 author: "{data.get('author')}"
@@ -271,15 +332,15 @@ source_url: "{pdf_url}"
 
     for chapter in data.get('chapters', []):
         chapter_summary = chapter.get('summary', '')
-        
+
         # Handle case where summary is returned as a list
         if isinstance(chapter_summary, list):
             chapter_summary = '\n'.join(str(item) for item in chapter_summary)
-        
+
         if not chapter_summary or (isinstance(chapter_summary, str) and len(chapter_summary.strip()) < 10):
             chapter_summary = "(Summary generation failed)"
-        
-        chapter_concepts = " ".join([f"[[{c}]]" for c in chapter.get('keyConcepts', [])])
+
+        chapter_concepts = _format_concepts(chapter.get('keyConcepts', []), emit_wiki_links)
         md += f"""
 ### {chapter.get('title')}
 {chapter_summary}

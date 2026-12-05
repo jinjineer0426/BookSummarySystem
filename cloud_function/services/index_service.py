@@ -1,6 +1,7 @@
 import re
 import math
 import json
+import posixpath
 from datetime import datetime
 from typing import List, Optional, Dict
 
@@ -156,16 +157,27 @@ class IndexService:
         self.concept_normalizer = ConceptNormalizer(gcs_service, gemini_service)
         self.category_normalizer = CategoryNormalizer(gcs_service)
 
-    def update_books_index(self, title: str, author: str, category: str) -> None:
-        """Updates the Books Index file in GCS."""
-        index_path = "01_Reading/00_Books_Index.md"
+    def update_books_index(
+        self,
+        title: str,
+        author: str,
+        category: str,
+        index_path: str = "90_Library/00_Books_Index.md",
+        books_dir: str = "90_Library/books",
+    ) -> None:
+        """Updates the Books Index file in GCS using standard Markdown links."""
         content = self.gcs.read_obsidian_file(index_path)
-        
+
         if not content:
             content = "# Books Index\n\n"
-        
-        entry = f"- [[{title}]] ({author}) - {category}"
-        
+
+        clean_title = re.sub(r'[\\/:*?"<>|]', '_', title)
+        clean_books_dir = books_dir.strip("/")
+        book_path = f"{clean_books_dir}/{clean_title}.md" if clean_books_dir else f"{clean_title}.md"
+        index_dir = posixpath.dirname(index_path.strip("/")) or "."
+        rel_path = posixpath.relpath(book_path, index_dir)
+        entry = f"- [{title}]({rel_path}) ({author}) - {category}"
+
         if entry not in content:
             content = content.rstrip() + "\n" + entry + "\n"
             self.gcs.write_to_obsidian_vault(index_path, content)

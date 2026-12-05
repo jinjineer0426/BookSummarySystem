@@ -1,15 +1,13 @@
-# Book Summary System: PDF to Knowledge Graph 🧠
+# Book Summary System: PDF to Isolated Book Library
 
-**自炊本のスキャン、要約の自動化、そして知識の可視化。**
+**自炊本のスキャンから章別要約の生成、隔離ライブラリへの保存までを自動化します。**
 
-![Obsidian Knowledge Graph](./docs/obsidian_graph.png)
-
-このシステムは、スキャンしたPDFライブラリを、相互に繋がった生きたナレッジベースへと進化させます。ファイルの整理や洞察の抽出といった退屈な作業を自動化し、[Obsidian](https://obsidian.md) を使った「アイデアの結合」に集中できる環境を提供します。
+このシステムは、スキャンした PDF 書籍を章ごとに構造化要約し、Obsidian Vault 内の隔離フォルダ（`90_Library/books/`）へ出力します。Second Brain 側の肥大化を防ぐため、自動コンセプトインデックス（`00_Concepts_Index.md`）、週次メンテナンスレポート、`00_Inbox/` 自動加工、本文中の `[[wiki-links]]` 生成は `config/system_config.json` の `obsidian_output` 設定でデフォルト無効化しています。
 
 ## なぜこのシステムを使うのか？
 
 - **📚 処理の自動化**: GoogleドライブにPDFを置くだけで、リネーム、カテゴリ分け、メタデータ抽出、要約が自動で行われます。
-- **🕸️ ナレッジグラフ**: 単なるフォルダ分けとは異なり、異なる書籍やWebクリップ間で重要な概念を繋ぎ合わせます。ある本の「生産性」というトピックが、別の本の「集中力」とどう関連しているかを可視化できます。
+- **🗂️ 隔離ライブラリ出力**: 要約 Markdown は `90_Library/books/<タイトル>.md`、書籍一覧は `90_Library/00_Books_Index.md` へ出力され、日常の Second Brain 探索を汚しません（`obsidian_output` 設定で従来動作へ戻すことも可能）。
 - **🤖 AIによる解析**: Gemini 3 Flash Preview を使用し、目次構造の抽出や、コンテキストを考慮した高品質な要約を生成します。
 - **⚡ 手間いらず**: Google Apps ScriptとCloud Functionsを利用し、すべてバックグラウンドで動作します。
 
@@ -32,10 +30,9 @@ flowchart LR
         F -->|Prompt| D
     end
 
-    subgraph Knowledge [Your Second Brain]
-        F -->|Markdown Summary| G[GCS: Obsidian Vault]
+    subgraph Knowledge [Isolated Book Library]
+        F -->|Markdown Summary| G[GCS: Obsidian Vault 90_Library]
         G -->|Sync| H[Obsidian App]
-        H --- I[Knowledge Graph]
     end
 ```
 
@@ -45,12 +42,15 @@ flowchart LR
 1. **Scan**: ScanSnapなどのスキャナーで、Googleドライブの「ScanRaw」フォルダに本をスキャンします。
 2. **Organize**: システムが起動（毎日）し、表紙を解析して著者名とタイトルを特定、適切なジャンルフォルダ（例：`Business/著者_タイトル.pdf`）に移動・リネームします。
 3. **Summarize**: 整理された新しいPDFを検知し、目次を読み取って各章ごとの構造化された要約を生成します。
-4. **Sync**: 要約は **`タイトル.md`** 形式のMarkdownファイルとしてObsidian Vaultに保存されます（著者名はファイル内に記載）。
+4. **Sync**: 要約は **`90_Library/books/タイトル.md`** として、目次は **`90_Library/00_Books_Index.md`** として保存されます（著者名はファイル内に記載）。
 
-### 2. 知識の発見
-- Obsidianを開くと、新しい書籍の要約が届いています。
-- 本の中で見つかった重要な**キーコンセプト**が自動的にリンクされます。
-- **グラフビュー**を探索して、その本が過去に保存した他の本やWebクリップとどう繋がっているかを確認できます。
+### 2. 出力制御（`config/system_config.json`）
+- `obsidian_output.books_dir`: 書籍要約の出力先（デフォルト `90_Library/books`）
+- `obsidian_output.books_index_path`: 書籍一覧の出力先（デフォルト `90_Library/00_Books_Index.md`）
+- `obsidian_output.enable_concept_index`: 自動コンセプト正規化と `00_Concepts_Index.md` 更新（デフォルト `false`）
+- `obsidian_output.enable_weekly_report`: 週次コンセプト分析レポート生成（デフォルト `false`）
+- `obsidian_output.enable_inbox_processing`: `00_Inbox/` の自動クリップ処理（デフォルト `false`）
+- `obsidian_output.emit_wiki_links`: 本文への `[[wiki-links]]` 出力（デフォルト `false`）
 
 ## ディレクトリ構成
 

@@ -1,4 +1,5 @@
 import os
+from typing import Any, Dict
 
 # === Configuration ===
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "")
@@ -93,4 +94,56 @@ SIMILARITY_THRESHOLD = float(get_config_value(
     "SIMILARITY_THRESHOLD",
     "0.82"
 ))
+
+
+def _to_bool(value: Any, default: bool = False) -> bool:
+    """Converts a configuration or environment value to bool."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "1", "yes", "on"):
+            return True
+        if normalized in ("false", "0", "no", "off"):
+            return False
+        return default
+    return bool(value)
+
+
+def get_obsidian_output_config() -> Dict[str, Any]:
+    """Returns Obsidian output paths and isolation feature flags."""
+    books_dir = str(
+        get_config_value("obsidian_output.books_dir", "OBSIDIAN_BOOKS_DIR", "90_Library/books")
+        or "90_Library/books"
+    ).strip() or "90_Library/books"
+    books_index_path = str(
+        get_config_value(
+            "obsidian_output.books_index_path",
+            "OBSIDIAN_BOOKS_INDEX_PATH",
+            "90_Library/00_Books_Index.md",
+        )
+        or "90_Library/00_Books_Index.md"
+    ).strip() or "90_Library/00_Books_Index.md"
+    return {
+        "books_dir": books_dir,
+        "books_index_path": books_index_path,
+        "enable_concept_index": _to_bool(
+            get_config_value("obsidian_output.enable_concept_index", "ENABLE_CONCEPT_INDEX", False),
+            default=False,
+        ),
+        "enable_weekly_report": _to_bool(
+            get_config_value("obsidian_output.enable_weekly_report", "ENABLE_WEEKLY_REPORT", False),
+            default=False,
+        ),
+        "enable_inbox_processing": _to_bool(
+            get_config_value("obsidian_output.enable_inbox_processing", "ENABLE_INBOX_PROCESSING", False),
+            default=False,
+        ),
+        "emit_wiki_links": _to_bool(
+            get_config_value("obsidian_output.emit_wiki_links", "EMIT_WIKI_LINKS", False),
+            default=False,
+        ),
+    }
 
