@@ -9,24 +9,38 @@ on:
       - 'gas/**'
       - '.clasp.json'
       - '.claspignore'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/deploy-gas.yaml'
+  workflow_dispatch:
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '22'
+          cache: 'npm'
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Create CLASPRC_JSON file
-        run: echo "${{ secrets.CLASPRC_JSON }}" > ~/.clasprc.json
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+        run: |
+          if [ -z "$CLASPRC_JSON" ]; then
+            echo "Error: CLASPRC_JSON secret is empty." >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$CLASPRC_JSON" > ~/.clasprc.json
+          node -e "JSON.parse(require('fs').readFileSync(process.env.HOME + '/.clasprc.json', 'utf8'));"
 
       - name: Push to GAS
-        run: npm run push
+        run: npx clasp push --force
