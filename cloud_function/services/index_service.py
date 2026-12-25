@@ -1,13 +1,33 @@
 import re
 import math
+import time
 import json
 import posixpath
 from datetime import datetime
 from typing import List, Optional, Dict
 
 from config import SIMILARITY_THRESHOLD
+
+try:  # pragma: no cover - import guard for environments without google-api-core
+    from google.api_core.exceptions import PreconditionFailed
+except Exception:  # noqa: BLE001
+    class PreconditionFailed(Exception):  # type: ignore[no-redef]
+        code = 412
+
+INDEX_WRITE_MAX_ATTEMPTS = 5
+
+
+def _is_generation_conflict(exc: Exception) -> bool:
+    return isinstance(exc, PreconditionFailed) or getattr(exc, "code", None) == 412
 from .gcs_service import GcsService
 from .gemini_service import GeminiService
+from .book_format import (  # noqa: F401  (re-exported as the public category API)
+    ALLOWED_BOOK_CATEGORIES,
+    clean_book_title,
+    encode_markdown_link_path,
+    normalize_book_category,
+    upsert_books_index_content,
+)
 
 class ConceptNormalizer:
     def __init__(self, gcs_service: GcsService, gemini_service: GeminiService):
@@ -164,24 +184,51 @@ class IndexService:
         category: str,
         index_path: str = "90_Library/00_Books_Index.md",
         books_dir: str = "90_Library/books",
+        core_thesis: str = "",
+        when_to_use: str = "",
+        clean_title: Optional[str] = None,
     ) -> None:
-        """Updates the Books Index file in GCS using standard Markdown links."""
-        content = self.gcs.read_obsidian_file(index_path)
+        """Upserts this book into the AI-routing catalog (00_Books_Index.md).
 
-        if not content:
-            content = "# Books Index\n\n"
+        Entries are grouped under the fixed category headings and keyed by link
+        target, so re-processing a book replaces (or moves) its entry instead of
+        appending a duplicate.
+        """
+        reader = getattr(self.gcs, "read_obsidian_file_with_generation", None)
+        for attempt in range(1, INDEX_WRITE_MAX_ATTEMPTS + 1):
+            if reader is not None:
+                content, generation = reader(index_path)
+                content = content or ""
+            else:  # legacy GCS adapters without generation support
+                content, generation = self.gcs.read_obsidian_file(index_path) or "", None
 
-        clean_title = re.sub(r'[\\/:*?"<>|]', '_', title)
-        clean_books_dir = books_dir.strip("/")
-        book_path = f"{clean_books_dir}/{clean_title}.md" if clean_books_dir else f"{clean_title}.md"
-        index_dir = posixpath.dirname(index_path.strip("/")) or "."
-        rel_path = posixpath.relpath(book_path, index_dir)
-        entry = f"- [{title}]({rel_path}) ({author}) - {category}"
-
-        if entry not in content:
-            content = content.rstrip() + "\n" + entry + "\n"
-            self.gcs.write_to_obsidian_vault(index_path, content)
-            print(f"Updated Books Index: added {title}")
+            new_content = upsert_books_index_content(
+                content,
+                title=title,
+                author=author,
+                category=category,
+                core_thesis=core_thesis,
+                when_to_use=when_to_use,
+                index_path=index_path,
+                books_dir=books_dir,
+                clean_title=clean_title,
+            )
+            if new_content == content:
+                return
+            try:
+                if generation is None:
+                    self.gcs.write_to_obsidian_vault(index_path, new_content)
+                else:
+                    # Conditional write: fails with 412 if another finalizer updated
+                    # the index after we read it, so no concurrent upsert is lost.
+                    self.gcs.write_to_obsidian_vault(index_path, new_content, if_generation_match=generation)
+                print(f"Updated Books Index: upserted {title}")
+                return
+            except Exception as e:  # noqa: BLE001
+                if not _is_generation_conflict(e) or attempt == INDEX_WRITE_MAX_ATTEMPTS:
+                    raise
+                print(f"Books Index generation conflict (attempt {attempt}); re-reading and retrying")
+                time.sleep(min(0.2 * attempt, 1.0))
 
     def update_concepts_index(self, concepts: List[str], book_title: str) -> None:
         """Updates the Concepts Index file in GCS."""

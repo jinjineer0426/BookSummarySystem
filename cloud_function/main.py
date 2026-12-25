@@ -290,13 +290,6 @@ def prepare_book(request):
                         chapters = [{"title": "Full Text", "content": text}]
             
             # 2. Setup Job in GCS
-            output_cfg = get_obsidian_output_config()
-            master_concepts = (
-                list(gcs.get_concepts().get("concepts", {}).keys())
-                if output_cfg["enable_concept_index"]
-                else []
-            )
-            
             job_metadata = {
                 "job_id": job_id, "file_id": file_id, "book_title": file_name,
                 "category": category, "total_chapters": len(chapters),
@@ -323,7 +316,7 @@ def prepare_book(request):
             for i, chapter in enumerate(chapters):
                 _create_cloud_task(gcs, queue_path, chapter_url, {
                     "job_id": job_id, "chapter_number": i,
-                    "book_title": file_name, "existing_concepts": master_concepts[:100]
+                    "book_title": file_name
                 }, delay_seconds=i * 60)
             
             _create_cloud_task(gcs, queue_path, final_url, {"job_id": job_id}, 

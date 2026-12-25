@@ -22,14 +22,31 @@ class GcsService:
     def obsidian_bucket(self):
         return self.client.bucket(self.obsidian_bucket_name)
 
-    def write_to_obsidian_vault(self, path: str, content: str) -> str:
-        """Writes content to the Obsidian vault GCS bucket."""
+    def write_to_obsidian_vault(self, path: str, content: str, if_generation_match=None) -> str:
+        """Writes content to the Obsidian vault GCS bucket.
+
+        if_generation_match: optional precondition (0 = object must not exist).
+        Raises google.api_core.exceptions.PreconditionFailed (HTTP 412) on conflict.
+        """
         blob = self.obsidian_bucket.blob(path)
+        kwargs = {}
+        if if_generation_match is not None:
+            kwargs["if_generation_match"] = if_generation_match
         blob.upload_from_string(
             content.encode('utf-8'), 
-            content_type='text/markdown; charset=utf-8'
+            content_type='text/markdown; charset=utf-8',
+            **kwargs
         )
         return f"gs://{self.obsidian_bucket_name}/{path}"
+
+    def read_obsidian_file_with_generation(self, path: str):
+        """Returns (content, generation); generation is 0 when the object does not exist."""
+        blob = self.obsidian_bucket.get_blob(path)
+        if blob is None:
+            return "", 0
+        generation = int(blob.generation or 0)
+        content = blob.download_as_text(if_generation_match=generation) if generation else blob.download_as_text()
+        return content, generation
     
     def read_obsidian_file(self, path: str) -> str:
         """Reads content from the Obsidian vault GCS bucket."""

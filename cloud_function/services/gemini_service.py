@@ -10,6 +10,20 @@ from config import GEMINI_API_KEY, get_config_value
 
 from services.logging_service import get_logger
 
+DEFAULT_TEMPERATURE = 0.2
+
+
+def _parse_temperature(value: Any) -> float:
+    """Reads gemini.temperature from config; falls back to 0.2 on invalid values."""
+    try:
+        temperature = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_TEMPERATURE
+    if not 0.0 <= temperature <= 2.0:
+        return DEFAULT_TEMPERATURE
+    return temperature
+
+
 class GeminiService:
     def __init__(self):
         logger = get_logger()
@@ -24,6 +38,9 @@ class GeminiService:
                 "gemini.model_id",
                 "GEMINI_MODEL_ID",
                 "gemini-3-flash-preview"
+            )
+            self.temperature = _parse_temperature(
+                get_config_value("gemini.temperature", "GEMINI_TEMPERATURE", 0.2)
             )
             self.embedding_model = "models/text-embedding-004"
             logger.debug(f"GeminiService initialized with model {self.model_name}")
@@ -46,7 +63,7 @@ class GeminiService:
         
         
         gen_config_args = {
-            "temperature": 0.2,
+            "temperature": getattr(self, "temperature", DEFAULT_TEMPERATURE),
             "top_p": 0.95,
             "top_k": 40,
             "max_output_tokens": 8192,

@@ -10,6 +10,102 @@ from googleapiclient.http import MediaIoBaseDownload
 from config import TOC_EXTRACTION_MODEL, TOC_IMAGE_DPI, TOC_SCAN_START_PAGE, TOC_SCAN_END_PAGE
 from services.logging_service import get_logger
 
+
+SECTION_CHAPTER = "chapter"
+SECTION_FRONT = "front_matter"
+SECTION_BACK = "back_matter"
+
+_FRONT_MATTER_RE = re.compile(
+    r"^(表紙|はじめに|まえがき|序文|序言|緒言|目次|推薦の言葉|推薦文|本書の(読み方|使い方|構成)|"
+    r"preface|foreword|introduction to the .* edition|contents|table of contents|prologue)\s*$",
+    re.IGNORECASE,
+)
+_BACK_MATTER_RE = re.compile(
+    r"^(謝辞|おわりに|あとがき|訳者あとがき|解説|監訳者あとがき|監修者あとがき|参考文献|引用文献|文献|注|原注|訳注|"
+    r"索引|著者紹介|著者略歴|訳者紹介|監訳者紹介|奥付|出典|付録|"
+    r"acknowledg(e)?ments?|afterword|epilogue|bibliography|references|notes|index|about the authors?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _classify_section(entry: Dict[str, Any]) -> str:
+    """Returns chapter / front_matter / back_matter (model label first, title heuristic second)."""
+    raw = str(entry.get("section_type") or "").strip().lower()
+    if raw in (SECTION_CHAPTER, SECTION_FRONT, SECTION_BACK):
+        return raw
+    if raw in ("front", "frontmatter"):
+        return SECTION_FRONT
+    if raw in ("back", "backmatter"):
+        return SECTION_BACK
+    title = re.sub(r"\s+", "", str(entry.get("title") or ""))
+    number = re.sub(r"\s+", "", str(entry.get("number") or ""))
+    label = title or number
+    # Numbered items (第N章 / Chapter N) are always body chapters.
+    if re.match(r"^(第.+[章部編]|chapter|ch\.?\d|\d)", number, re.IGNORECASE):
+        return SECTION_CHAPTER
+    if _FRONT_MATTER_RE.match(label):
+        return SECTION_FRONT
+    if _BACK_MATTER_RE.match(label):
+        return SECTION_BACK
+    return SECTION_CHAPTER
+
+
+def resolve_toc_page_ranges(entries: List[Dict[str, Any]], total_pages: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Computes each TOC item's page range using ALL items, then keeps only body chapters.
+
+    1. Every item (front matter, chapters, back matter) gets an integer start page.
+    2. End page = (start page of the next item with a strictly larger start) - 1,
+       so the last chapter stops right before あとがき/参考文献/索引 instead of running
+       to the end of the PDF. Items sharing a start page never get inverted ranges.
+    3. Only `chapter` items are returned.
+    """
+    info: Dict[str, Any] = {"dropped_invalid": 0, "excluded": [], "last_chapter_runs_to_end": False}
+    items: List[Dict[str, Any]] = []
+    for order, raw in enumerate(entries or []):
+        if not isinstance(raw, dict):
+            info["dropped_invalid"] += 1
+            continue
+        item = dict(raw)
+        start = item.get("content_start_page")
+        if isinstance(start, str):
+            digits = re.sub(r"\D", "", start)
+            start = int(digits) if digits else None
+        if isinstance(start, bool) or not isinstance(start, int) or start < 1 or start > total_pages:
+            info["dropped_invalid"] += 1
+            continue
+        item["content_start_page"] = start
+        item["section_type"] = _classify_section(item)
+        item["_order"] = order
+        items.append(item)
+
+    items.sort(key=lambda x: (x["content_start_page"], x["_order"]))
+    starts = [it["content_start_page"] for it in items]
+    for i, item in enumerate(items):
+        start = item["content_start_page"]
+        next_start = next((s for s in starts[i + 1:] if s > start), None)
+        end = (next_start - 1) if next_start is not None else total_pages
+        item["content_end_page"] = max(start, min(end, total_pages))
+
+    chapters = []
+    for item in items:
+        item.pop("_order", None)
+        if item["section_type"] == SECTION_CHAPTER:
+            chapters.append(item)
+        else:
+            info["excluded"].append({"title": item.get("title"), "section_type": item["section_type"],
+                                     "pages": [item["content_start_page"], item["content_end_page"]]})
+
+    if chapters and chapters[-1] is items[-1] and len(chapters) >= 3:
+        spans = sorted(c["content_end_page"] - c["content_start_page"] + 1 for c in chapters[:-1])
+        median = spans[len(spans) // 2]
+        last_span = chapters[-1]["content_end_page"] - chapters[-1]["content_start_page"] + 1
+        if last_span > max(3 * median, median + 40):
+            # No back matter detected after the last chapter: it may include the
+            # afterword/references. Flag it (we do not cut text we cannot classify).
+            info["last_chapter_runs_to_end"] = True
+    return chapters, info
+
+
 class PdfProcessor:
     def download_file_to_temp(self, drive_service, file_id: str, file_name: str) -> str:
         """Downloads file content from Google Drive to a temporary file."""
@@ -285,24 +381,30 @@ class PdfProcessor:
             prompt = f"""あなたは日本語書籍の目次（Table of Contents）を解析する専門家です。
 
 【タスク】
-添付画像から目次ページを特定し、**筆者が意図した最小の構成単位（各章や節などの詳細項目）**を抽出してください。
+添付画像から目次ページを特定し、**原則として「章（Chapter / 第N章 / 部内の章）」レベルの主要構成単位**を抽出してください。
+節・項・小見出しまで細分化しないでください（目安は 1 冊あたり 5〜25 章程度）。
 
 【PDF情報】
 - 総ページ数: {total_pages}
 - ファイル名: {filename}
 - スキャン範囲: 1〜{scan_end}ページ目
 
-【最小構成単位の判断基準】
+【抽出単位の判断基準】
 - 「第一部」「第二部」のような**大区分（部）**がある場合：
-  → **「部」に属するすべての章を漏れなく抽出してください**。
+  → 「部」そのものではなく、**各部に属する章を漏れなく**抽出してください。
   → 例：「第1部」に第1〜4章が含まれる場合、第1章・第2章・第3章・第4章をすべて個別に抽出します。
-  → 部だけでは要約が広範になりすぎるため、その下の階層（章・節）を重視してください。
-  
+
 - 「第1章」「第2章」のような**章**がある場合：
-  → これを最小の構成単位として抽出してください。
-  
-- 辞書型書籍（「01 概念名」のような短い項目が並ぶ）：
-  → 各項目を個別の単位として抽出してください。
+  → 章を抽出単位とし、その下の節（1-1、1.2 など）・項・小見出しは抽出しないでください。
+
+- 章番号のない書籍（「01 概念名」のような短い項目が多数並ぶ辞書型など）：
+  → 目次上で最上位にある見出しのまとまりを抽出し、目安（5〜25 件）を大きく超える場合は、上位の区分（パート・グループ）単位で抽出してください。
+
+【前付・後付（Front/Back matter）の扱い】
+- 目次に載っている前付・後付も**開始ページ付きで必ず列挙**し、`section_type` で区別してください（本編章の終了ページを正確に決めるために使います。要約対象にはなりません）。
+  - `"front_matter"`: 表紙・はじめに・まえがき・序文・目次 など本編より前のもの
+  - `"back_matter"`: 謝辞・おわりに・あとがき・訳者あとがき・解説・参考文献・注・索引・著者紹介・奥付 など本編より後のもの
+  - `"chapter"`: 本編の章。実質的な内容を持つ**序章・終章**（「序章 ○○とは何か」「終章 これからの○○」など）は `"chapter"` とします。
 
 【重要な区別】
 ⚠️ 以下は目次ではありません。無視してください：
@@ -323,7 +425,8 @@ class PdfProcessor:
 
 【抽出ルール】
 1. **目次ページが見つかった場合**:
-   - 抽出した「部」は含めず、その下の「章」や「節」などの階層をフラットなリストとして抽出
+   - 「部」は含めず、その下の「章」をフラットなリストとして抽出（節・項は含めない）
+   - 前付・後付も目次順に含め、`section_type` を `front_matter` / `back_matter` にする
    - ページ番号が {total_pages} を超える項目は除外
    - 同じ章番号が複数回現れる場合は、最初の1つのみ採用
 
@@ -339,14 +442,28 @@ class PdfProcessor:
   "toc_page_numbers": [4, 5],
   "chapters_in_this_volume": [
     {{
+      "number": "",
+      "title": "はじめに",
+      "content_start_page": 3,
+      "section_type": "front_matter"
+    }},
+    {{
       "number": "第1章",
       "title": "脳科学と時間管理",
-      "content_start_page": 15
+      "content_start_page": 15,
+      "section_type": "chapter"
     }},
     {{
       "number": "第2章",
       "title": "朝のルーティン",
-      "content_start_page": 45
+      "content_start_page": 45,
+      "section_type": "chapter"
+    }},
+    {{
+      "number": "",
+      "title": "あとがき",
+      "content_start_page": 201,
+      "section_type": "back_matter"
     }}
   ]
 }}
@@ -371,7 +488,8 @@ class PdfProcessor:
                             "properties": {
                                 "number": {"type": "string"},
                                 "title": {"type": "string"},
-                                "content_start_page": {"type": "integer"}
+                                "content_start_page": {"type": "integer"},
+                                "section_type": {"type": "string"}
                             },
                             "required": ["number", "title", "content_start_page"]
                         }
@@ -394,28 +512,17 @@ class PdfProcessor:
                 self._save_toc_error(gcs_service, job_id, error_details)
                 return None
                 
-            # Post-process: Ensure start pages are integers
-            chapters = result.get("chapters_in_this_volume", [])
-            for ch in chapters:
-                if isinstance(ch.get("content_start_page"), str):
-                    try:
-                        ch["content_start_page"] = int(re.sub(r'\D', '', ch["content_start_page"]))
-                    except:
-                        ch["content_start_page"] = None
-            
-            # Sort chapters by content_start_page to ensure correct order
-            chapters = [ch for ch in chapters if isinstance(ch.get("content_start_page"), int)]
-            chapters.sort(key=lambda x: x.get("content_start_page", 0))
-            
-            # Calculate end pages based on sorted order
-            for i, ch in enumerate(chapters):
-                start = ch.get("content_start_page")
-                chapter_end = total_pages
-                if i + 1 < len(chapters):
-                    next_start = chapters[i+1].get("content_start_page")
-                    if isinstance(next_start, int) and next_start > start:
-                        chapter_end = next_start - 1
-                ch["content_end_page"] = chapter_end
+            # Compute page ranges with front/back matter included, then keep only
+            # body chapters (so the last chapter does not swallow あとがき/索引).
+            chapters, range_info = resolve_toc_page_ranges(
+                result.get("chapters_in_this_volume", []), total_pages
+            )
+            if range_info["excluded"]:
+                logger.info(f"Excluded front/back matter from TOC: {range_info['excluded']}")
+            if range_info["last_chapter_runs_to_end"]:
+                logger.warning("Last chapter runs to the end of the PDF and is unusually long; "
+                               "back matter may be included (no back_matter item detected).")
+            result["range_info"] = range_info
             
             # Quality validation
             is_valid, reason = self._validate_toc_quality(chapters)
@@ -568,6 +675,9 @@ class PdfProcessor:
         chapters_list = toc_data.get("chapters_in_this_volume", [])
         
         for ch in chapters_list:
+            if ch.get("section_type") in (SECTION_FRONT, SECTION_BACK):
+                # Safety net: front/back matter is never summarized as a chapter.
+                continue
             title = ch.get("title", "Untitled")
             number = ch.get("number", "")
             full_title = f"{number} {title}".strip()
